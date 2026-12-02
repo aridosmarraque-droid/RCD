@@ -7,6 +7,7 @@ import { LoginView } from './components/LoginView';
 import { SettingsModal } from './components/SettingsModal';
 import { RCDService } from './services/rcdStorage';
 import { SupabaseService } from './services/supabaseClient';
+import { EmailService } from './services/emailService';
 import { Client, Albaran, Certificate, RCDUser } from './types/rcd';
 
 export default function App() {
@@ -94,6 +95,7 @@ export default function App() {
       applyUserSecurity(savedUser, RCDService.getClients());
     }
     loadData();
+    EmailService.fetchServerStatus().catch(() => {});
   }, []);
 
   const handleLoginSuccess = (user: RCDUser) => {
