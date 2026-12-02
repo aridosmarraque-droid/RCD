@@ -38,6 +38,14 @@ try {
     'rcd_email_api_key',
     'rcd_email_from_address',
     'rcd_email_signer_address',
+    'rcd_email_report_recipient',
+    'rcd_email_daily_report_enabled',
+    'rcd_email_smtp_host',
+    'rcd_email_smtp_port',
+    'rcd_email_smtp_user',
+    'rcd_email_smtp_pass',
+    'rcd_email_smtp_secure',
+    'rcd_daily_report_sent_date',
   ]);
   
   const toDelete: string[] = [];
@@ -579,6 +587,9 @@ export class RCDService {
     }
 
     const albaranes = this.getAlbaranes();
+    const todayStr = this.getLocalISODate(new Date());
+    const previousAlbaranesSnapshot = [...albaranes];
+    const hadEntriesTodayLocal = previousAlbaranesSnapshot.some((a) => this.isAlbaranOnDate(a, todayStr));
 
     // Ensure client exists
     const client = await this.upsertClientFromScan(newAlbaran.clientCode, newAlbaran.clientName);
@@ -656,25 +667,21 @@ export class RCDService {
 
       // Email notification via EmailService if client has notifyEmail enabled and an email address
       if (client.notifyEmail && client.email) {
-        if (EmailService.isConfigured()) {
-          try {
-            const emailResult = await Promise.race([
-              EmailService.sendAlbaranEmail(client.email, client.name, created),
-              new Promise<{ success: boolean; error?: string }>((resolve) =>
-                setTimeout(() => resolve({ success: false, error: 'Timeout de red Email (6s)' }), 6000)
-              ),
-            ]);
-            if (emailResult.success) {
-              emailSent = true;
-              console.log('✅ Correo de albarán entregado con éxito a:', client.email);
-            } else {
-              console.warn('⚠️ Fallo en el envío de correo de albarán:', emailResult.error);
-            }
-          } catch (e) {
-            console.warn('⚠️ Error enviando correo de albarán:', e);
+        try {
+          const emailResult = await Promise.race([
+            EmailService.sendAlbaranEmail(client.email, client.name, created),
+            new Promise<{ success: boolean; error?: string }>((resolve) =>
+              setTimeout(() => resolve({ success: false, error: 'Timeout de red Email (10s)' }), 10000)
+            ),
+          ]);
+          if (emailResult.success) {
+            emailSent = true;
+            console.log('✅ Correo de albarán entregado con éxito a:', client.email);
+          } else {
+            console.warn('⚠️ Fallo en el envío de correo de albarán:', emailResult.error);
           }
-        } else {
-          console.info('ℹ️ Cliente tiene Email activado, pero el servicio de correo no está configurado en Ajustes.');
+        } catch (e) {
+          console.warn('⚠️ Error enviando correo de albarán:', e);
         }
       }
 
@@ -696,6 +703,16 @@ export class RCDService {
           SupabaseService.insertAlbaran(currentAlbs[idx]).catch(() => {});
         }
       }
+
+      // 3. Si es el PRIMER albarán del día, disparar informe automático del último día con entradas (datos + fotos)
+      this.dispatchLastDayEntriesReportIfFirstOfDay(
+        todayStr,
+        created,
+        previousAlbaranesSnapshot,
+        hadEntriesTodayLocal
+      ).catch((repErr) => {
+        console.warn('Notice en informe diario automático:', repErr);
+      });
     })();
 
     return created;
@@ -1216,20 +1233,18 @@ export class RCDService {
     }
 
     // When client creates/requests certificate: DO NOT notify client (notification only upon admin digital signature)
-    // Send pending signature notification to director/manager if email is configured
-    if (EmailService.isConfigured()) {
-      try {
-        await EmailService.sendPendingSignatureEmail({
-          certificateNumber: newCertificate.certificateNumber,
-          clientName: newCertificate.clientName,
-          thirdPartyName: newCertificate.thirdPartyName,
-          constructionSiteName: newCertificate.constructionSiteName,
-          totalTons: newCertificate.totalTons,
-          issueDate: newCertificate.issueDate,
-        });
-      } catch (err) {
-        console.warn('Notice sending pending signature notice to admin:', err);
-      }
+    // Send pending signature notification to director/manager
+    try {
+      await EmailService.sendPendingSignatureEmail({
+        certificateNumber: newCertificate.certificateNumber,
+        clientName: newCertificate.clientName,
+        thirdPartyName: newCertificate.thirdPartyName,
+        constructionSiteName: newCertificate.constructionSiteName,
+        totalTons: newCertificate.totalTons,
+        issueDate: newCertificate.issueDate,
+      });
+    } catch (err) {
+      console.warn('Notice sending pending signature notice to admin:', err);
     }
 
     return newCertificate;
@@ -1298,7 +1313,7 @@ export class RCDService {
       }
 
       // 2. Email notification if client enabled email notification
-      if (client.notifyEmail && client.email && EmailService.isConfigured()) {
+      if (client.notifyEmail && client.email) {
         try {
           await EmailService.sendSignedCertificateEmail(client.email, {
             certificateNumber: updatedCert.certificateNumber,
@@ -1808,5 +1823,287 @@ export class RCDService {
 
   static logout(): void {
     localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+  }
+
+  // ===============================================
+  // DAILY ENTRIES EMAIL REPORT (FIRST ALBARÁN OF DAY)
+  // ===============================================
+  private static _dailyReportInFlightDate: string | null = null;
+
+  static getLocalISODate(date: Date = new Date()): string {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  static normalizeAlbaranDate(rawDate?: string, fallbackIsoTimestamp?: string): string {
+    if (rawDate) {
+      const trimmed = rawDate.trim();
+      const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (isoMatch) {
+        return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+      }
+      const esMatch = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+      if (esMatch) {
+        const day = esMatch[1].padStart(2, '0');
+        const month = esMatch[2].padStart(2, '0');
+        const year = esMatch[3].length === 2 ? `20${esMatch[3]}` : esMatch[3];
+        return `${year}-${month}-${day}`;
+      }
+    }
+    if (fallbackIsoTimestamp) {
+      const d = new Date(fallbackIsoTimestamp);
+      if (!isNaN(d.getTime())) {
+        return this.getLocalISODate(d);
+      }
+    }
+    return '';
+  }
+
+  static isAlbaranOnDate(alb: Albaran, targetDate: string): boolean {
+    const albDate = this.normalizeAlbaranDate(alb.date);
+    if (albDate === targetDate) return true;
+    if (alb.createdAt) {
+      const createdD = new Date(alb.createdAt);
+      if (!isNaN(createdD.getTime()) && this.getLocalISODate(createdD) === targetDate) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static async hydrateAlbaranesPhotos(entries: Albaran[]): Promise<Albaran[]> {
+    const cloned = entries.map((e) => ({ ...e }));
+
+    // 1. Buscar fotos en IndexedDB local primero
+    try {
+      const idbList = await loadAlbaranesFromIndexedDB();
+      if (idbList && idbList.length > 0) {
+        const idbMap = new Map(idbList.map((a) => [a.id, a]));
+        for (const item of cloned) {
+          const local = idbMap.get(item.id);
+          if (local) {
+            if (!item.albaranPhotoUrl && local.albaranPhotoUrl) item.albaranPhotoUrl = local.albaranPhotoUrl;
+            if (!item.truckPhotoUrl && local.truckPhotoUrl) item.truckPhotoUrl = local.truckPhotoUrl;
+            if (!item.unloadPhotoUrl && local.unloadPhotoUrl) item.unloadPhotoUrl = local.unloadPhotoUrl;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // 2. Hidratar en lote desde Supabase para los albaranes que aún no tengan alguna foto
+    if (SupabaseService.isConfigured()) {
+      const missingIds = cloned
+        .filter((a) => !a.albaranPhotoUrl || !a.truckPhotoUrl || !a.unloadPhotoUrl)
+        .map((a) => a.id);
+
+      const BATCH_SIZE = 10;
+      for (let i = 0; i < missingIds.length; i += BATCH_SIZE) {
+        const batchIds = missingIds.slice(i, i + BATCH_SIZE);
+        try {
+          const photoMap = await SupabaseService.fetchPhotosBatch(batchIds);
+          for (const item of cloned) {
+            const p = photoMap[item.id];
+            if (p) {
+              if (!item.albaranPhotoUrl && p.albaranPhotoUrl) item.albaranPhotoUrl = p.albaranPhotoUrl;
+              if (!item.truckPhotoUrl && p.truckPhotoUrl) item.truckPhotoUrl = p.truckPhotoUrl;
+              if (!item.unloadPhotoUrl && p.unloadPhotoUrl) item.unloadPhotoUrl = p.unloadPhotoUrl;
+            }
+          }
+        } catch (err) {
+          console.warn('Notice hidratando fotos para informe diario:', err);
+        }
+      }
+    }
+
+    return cloned;
+  }
+
+  private static mergeAlbaranLists(localList: Albaran[], remoteList: Albaran[] | null): Albaran[] {
+    const byId = new Map<string, Albaran>();
+    for (const r of remoteList || []) {
+      byId.set(r.id, r);
+    }
+    for (const l of localList) {
+      const prev = byId.get(l.id);
+      if (!prev) {
+        byId.set(l.id, l);
+      } else {
+        byId.set(l.id, {
+          ...prev,
+          albaranPhotoUrl: prev.albaranPhotoUrl || l.albaranPhotoUrl,
+          truckPhotoUrl: prev.truckPhotoUrl || l.truckPhotoUrl,
+          unloadPhotoUrl: prev.unloadPhotoUrl || l.unloadPhotoUrl,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }
+
+  static async dispatchLastDayEntriesReportIfFirstOfDay(
+    todayStr: string,
+    created: Albaran,
+    localSnapshotBeforeInsert: Albaran[],
+    hadEntriesTodayLocal: boolean
+  ): Promise<void> {
+    const config = EmailService.getConfig();
+    if (!config.dailyReportEnabled) return;
+    if (hadEntriesTodayLocal) return;
+
+    const alreadySentDate = localStorage.getItem('rcd_daily_report_sent_date');
+    if (alreadySentDate === todayStr || this._dailyReportInFlightDate === todayStr) {
+      return;
+    }
+
+    this._dailyReportInFlightDate = todayStr;
+    try {
+      let remoteList: Albaran[] | null = null;
+      if (SupabaseService.isConfigured()) {
+        try {
+          remoteList = await Promise.race([
+            SupabaseService.fetchAlbaranes(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+          ]);
+        } catch {
+          remoteList = null;
+        }
+      }
+
+      const combinedOthers = this.mergeAlbaranLists(localSnapshotBeforeInsert, remoteList).filter(
+        (a) => a.id !== created.id
+      );
+
+      // Comprobar en remoto (multi-dispositivo) si otro operario ya registró albarán hoy
+      const alreadyHadTodayRemote = combinedOthers.some((a) => this.isAlbaranOnDate(a, todayStr));
+      if (alreadyHadTodayRemote) {
+        localStorage.setItem('rcd_daily_report_sent_date', todayStr);
+        return;
+      }
+
+      // Buscar el último día estrictamente anterior a todayStr en el que haya habido entradas
+      const previousDates = new Set<string>();
+      for (const alb of combinedOthers) {
+        const dKey = this.normalizeAlbaranDate(alb.date, alb.createdAt);
+        if (dKey && dKey < todayStr) {
+          previousDates.add(dKey);
+        }
+      }
+
+      if (previousDates.size === 0) {
+        console.info('ℹ️ [Informe Diario] Primer albarán del día, pero no hay días previos con entradas.');
+        localStorage.setItem('rcd_daily_report_sent_date', todayStr);
+        return;
+      }
+
+      const lastActiveDate = Array.from(previousDates).sort().pop()!;
+      const lastDayEntries = combinedOthers.filter(
+        (alb) => this.normalizeAlbaranDate(alb.date, alb.createdAt) === lastActiveDate
+      );
+
+      if (lastDayEntries.length === 0) return;
+
+      console.log(
+        `📊 [Informe Diario Automático] Primer albarán del día (${created.numAlbaran}). Preparando informe del último día activo (${lastActiveDate}) con ${lastDayEntries.length} entradas y sus fotos...`
+      );
+
+      const hydratedEntries = await this.hydrateAlbaranesPhotos(lastDayEntries);
+      const result = await EmailService.sendDailyEntriesReport({
+        reportDate: lastActiveDate,
+        todayDate: todayStr,
+        triggeredByAlbaranNum: created.numAlbaran,
+        entries: hydratedEntries,
+        isManual: false,
+      });
+
+      if (result.success) {
+        localStorage.setItem('rcd_daily_report_sent_date', todayStr);
+        console.log(
+          `✅ [Informe Diario Automático] Enviado con éxito (${result.totalEntries} entradas, ${result.totalPhotos} fotos, ${result.partsSent} envío/s).`
+        );
+      } else {
+        console.warn('⚠️ [Informe Diario Automático] No se pudo enviar:', result.error);
+      }
+    } finally {
+      if (this._dailyReportInFlightDate === todayStr) {
+        this._dailyReportInFlightDate = null;
+      }
+    }
+  }
+
+  /**
+   * Permite lanzar manualmente desde Ajustes -> Correo el informe del último día con entradas y fotos.
+   */
+  static async sendLastDayEntriesReportManual(recipientOverride?: string): Promise<{
+    success: boolean;
+    reportDate?: string;
+    partsSent: number;
+    totalEntries: number;
+    totalPhotos: number;
+    provider?: string;
+    error?: string;
+  }> {
+    const todayStr = this.getLocalISODate(new Date());
+    const localList = this.getAlbaranes();
+    let remoteList: Albaran[] | null = null;
+
+    if (SupabaseService.isConfigured()) {
+      try {
+        remoteList = await Promise.race([
+          SupabaseService.fetchAlbaranes(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+        ]);
+      } catch {
+        remoteList = null;
+      }
+    }
+
+    const allAlbaranes = this.mergeAlbaranLists(localList, remoteList);
+    if (allAlbaranes.length === 0) {
+      return {
+        success: false,
+        partsSent: 0,
+        totalEntries: 0,
+        totalPhotos: 0,
+        error: 'No hay albaranes registrados en la base de datos para generar el informe.',
+      };
+    }
+
+    const previousDates = new Set<string>();
+    const allDates = new Set<string>();
+    for (const alb of allAlbaranes) {
+      const dKey = this.normalizeAlbaranDate(alb.date, alb.createdAt);
+      if (dKey) {
+        allDates.add(dKey);
+        if (dKey < todayStr) {
+          previousDates.add(dKey);
+        }
+      }
+    }
+
+    const targetDate =
+      previousDates.size > 0
+        ? Array.from(previousDates).sort().pop()!
+        : Array.from(allDates).sort().pop()!;
+
+    const targetEntries = allAlbaranes.filter(
+      (alb) => this.normalizeAlbaranDate(alb.date, alb.createdAt) === targetDate
+    );
+
+    const hydrated = await this.hydrateAlbaranesPhotos(targetEntries);
+    const res = await EmailService.sendDailyEntriesReport({
+      reportDate: targetDate,
+      todayDate: todayStr,
+      entries: hydrated,
+      recipientOverride,
+      isManual: true,
+    });
+
+    return {
+      ...res,
+      reportDate: targetDate,
+    };
   }
 }
