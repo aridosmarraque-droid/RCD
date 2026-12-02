@@ -1,3 +1,6 @@
+import tls from 'node:tls';
+import net from 'node:net';
+
 interface EmailAttachmentInput {
   filename: string;
   content: string; // base64 (with or without data:...;base64, prefix)
@@ -51,6 +54,305 @@ function stripBase64Prefix(b64: string): string {
   if (!b64) return '';
   const idx = b64.indexOf('base64,');
   return idx !== -1 ? b64.slice(idx + 7).trim() : b64.trim();
+}
+
+function wrapBase64(b64: string): string {
+  const clean = b64.replace(/\s+/g, '');
+  const lines: string[] = [];
+  for (let i = 0; i < clean.length; i += 76) {
+    lines.push(clean.slice(i, i + 76));
+  }
+  return lines.join('\r\n');
+}
+
+function encodeMimeHeaderWord(str: string): string {
+  const hasNonAscii = /[^\x20-\x7E]/.test(str);
+  if (!hasNonAscii) return str;
+  return `=?UTF-8?B?${Buffer.from(str, 'utf8').toString('base64')}?=`;
+}
+
+function sanitizeHeaderValue(val: string): string {
+  return String(val || '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function buildMimeMessage(params: {
+  fromHeader: string;
+  toList: string[];
+  replyTo?: string;
+  subject: string;
+  text: string;
+  html: string;
+  attachments: Array<{
+    filename: string;
+    content: string;
+    contentType: string;
+    cid?: string;
+  }>;
+}): string {
+  const rnd = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const altBoundary = `=_rcd_alt_${rnd}`;
+  const relBoundary = `=_rcd_rel_${rnd}`;
+
+  const headers: string[] = [
+    `From: ${sanitizeHeaderValue(params.fromHeader)}`,
+    `To: ${params.toList.map(sanitizeHeaderValue).join(', ')}`,
+    ...(params.replyTo ? [`Reply-To: ${sanitizeHeaderValue(params.replyTo)}`] : []),
+    `Subject: ${encodeMimeHeaderWord(sanitizeHeaderValue(params.subject))}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${rnd}@marraque.es>`,
+    `MIME-Version: 1.0`,
+  ];
+
+  const textB64 = wrapBase64(Buffer.from(params.text || '', 'utf8').toString('base64'));
+  const htmlB64 = wrapBase64(Buffer.from(params.html || `<pre>${params.text || ''}</pre>`, 'utf8').toString('base64'));
+
+  const altPartLines = [
+    `--${altBoundary}`,
+    `Content-Type: text/plain; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    textB64,
+    ``,
+    `--${altBoundary}`,
+    `Content-Type: text/html; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    htmlB64,
+    ``,
+    `--${altBoundary}--`,
+  ].join('\r\n');
+
+  if (params.attachments.length === 0) {
+    headers.push(`Content-Type: multipart/alternative; boundary="${altBoundary}"`);
+    return `${headers.join('\r\n')}\r\n\r\n${altPartLines}\r\n`;
+  }
+
+  headers.push(`Content-Type: multipart/related; type="multipart/alternative"; boundary="${relBoundary}"`);
+
+  const parts: string[] = [
+    `--${relBoundary}`,
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    ``,
+    altPartLines,
+  ];
+
+  for (const att of params.attachments) {
+    const safeFilename = sanitizeHeaderValue(att.filename).replace(/"/g, "'");
+    const cType = sanitizeHeaderValue(att.contentType || 'image/jpeg');
+    const attHeaders = [
+      `--${relBoundary}`,
+      `Content-Type: ${cType}; name="${safeFilename}"`,
+      `Content-Transfer-Encoding: base64`,
+      ...(att.cid
+        ? [
+            `Content-ID: <${sanitizeHeaderValue(att.cid)}>`,
+            `Content-Disposition: inline; filename="${safeFilename}"`,
+          ]
+        : [`Content-Disposition: attachment; filename="${safeFilename}"`]),
+      ``,
+      wrapBase64(att.content),
+    ];
+    parts.push(attHeaders.join('\r\n'));
+  }
+
+  parts.push(`--${relBoundary}--`);
+  return `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n`;
+}
+
+async function sendViaRawSmtp(options: {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass: string;
+  envelopeFrom: string;
+  fromHeader: string;
+  toList: string[];
+  replyTo?: string;
+  subject: string;
+  text: string;
+  html: string;
+  attachments: Array<{
+    filename: string;
+    content: string;
+    contentType: string;
+    cid?: string;
+  }>;
+}): Promise<{ messageId: string }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let activeSocket: net.Socket | tls.TLSSocket;
+    let buffer = '';
+    let pendingResolve: ((resp: { code: number; lines: string[] }) => void) | null = null;
+    let pendingReject: ((err: Error) => void) | null = null;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (pendingReject) {
+        const rej = pendingReject;
+        pendingResolve = null;
+        pendingReject = null;
+        rej(err);
+      }
+      try {
+        activeSocket?.destroy();
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
+    let multiLines: string[] = [];
+    const attachDataListener = (sock: net.Socket | tls.TLSSocket) => {
+      sock.setEncoding('utf8');
+      sock.setTimeout(25000);
+      sock.on('timeout', () => fail(new Error(`Timeout de conexión SMTP (${options.host}:${options.port})`)));
+      sock.on('error', (e) => fail(new Error(`Error de socket SMTP: ${e.message}`)));
+      sock.on('data', (chunk: string) => {
+        buffer += chunk;
+        while (true) {
+          const nlIdx = buffer.indexOf('\n');
+          if (nlIdx === -1) break;
+          const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
+          buffer = buffer.slice(nlIdx + 1);
+          if (rawLine) multiLines.push(rawLine);
+
+          // Multi-line SMTP response ends when index 3 is a space (e.g., "250 OK")
+          if (/^\d{3} /.test(rawLine)) {
+            const code = parseInt(rawLine.slice(0, 3), 10);
+            const lines = [...multiLines];
+            multiLines = [];
+            if (pendingResolve) {
+              const res = pendingResolve;
+              pendingResolve = null;
+              pendingReject = null;
+              res({ code, lines });
+            }
+          }
+        }
+      });
+    };
+
+    const waitResponse = (): Promise<{ code: number; lines: string[] }> =>
+      new Promise((res, rej) => {
+        pendingResolve = res;
+        pendingReject = rej;
+      });
+
+    const sendCommand = async (cmd: string, expectedCodes: number[]): Promise<{ code: number; lines: string[] }> => {
+      const respPromise = waitResponse();
+      activeSocket.write(`${cmd}\r\n`);
+      const resp = await respPromise;
+      if (!expectedCodes.includes(resp.code)) {
+        throw new Error(`SMTP rechazó "${cmd.split(' ')[0]}" (${resp.code}): ${resp.lines.join(' ')}`);
+      }
+      return resp;
+    };
+
+    const runProtocol = async () => {
+      try {
+        // 1. Saludo inicial 220
+        const greeting = await waitResponse();
+        if (greeting.code !== 220) {
+          throw new Error(`Saludo SMTP inesperado (${greeting.code}): ${greeting.lines.join(' ')}`);
+        }
+
+        // 2. EHLO
+        await sendCommand('EHLO marraque.local', [250]);
+
+        // 3. STARTTLS si no es TLS directo
+        if (!options.secure) {
+          await sendCommand('STARTTLS', [220]);
+          const upgraded = await new Promise<tls.TLSSocket>((resTls, rejTls) => {
+            const tlsSock = tls.connect(
+              {
+                socket: activeSocket,
+                servername: options.host,
+              },
+              () => resTls(tlsSock)
+            );
+            tlsSock.once('error', rejTls);
+          });
+          activeSocket.removeAllListeners('data');
+          activeSocket.removeAllListeners('error');
+          activeSocket.removeAllListeners('timeout');
+          activeSocket = upgraded;
+          buffer = '';
+          attachDataListener(activeSocket);
+          await sendCommand('EHLO marraque.local', [250]);
+        }
+
+        // 4. AUTH LOGIN
+        await sendCommand('AUTH LOGIN', [334]);
+        await sendCommand(Buffer.from(options.user, 'utf8').toString('base64'), [334]);
+        await sendCommand(Buffer.from(options.pass, 'utf8').toString('base64'), [235]);
+
+        // 5. MAIL FROM & RCPT TO
+        await sendCommand(`MAIL FROM:<${sanitizeHeaderValue(options.envelopeFrom)}>`, [250]);
+        for (const rcpt of options.toList) {
+          await sendCommand(`RCPT TO:<${sanitizeHeaderValue(rcpt)}>`, [250, 251]);
+        }
+
+        // 6. DATA
+        await sendCommand('DATA', [354]);
+        const mime = buildMimeMessage({
+          fromHeader: options.fromHeader,
+          toList: options.toList,
+          replyTo: options.replyTo,
+          subject: options.subject,
+          text: options.text,
+          html: options.html,
+          attachments: options.attachments,
+        });
+
+        // Dot-stuffing según RFC 5321
+        const stuffed = mime.replace(/(^|\r\n)\./g, '$1..');
+        const dataDonePromise = waitResponse();
+        activeSocket.write(`${stuffed}\r\n.\r\n`);
+        const dataResp = await dataDonePromise;
+        if (dataResp.code !== 250) {
+          throw new Error(`Error al confirmar envío SMTP (${dataResp.code}): ${dataResp.lines.join(' ')}`);
+        }
+
+        // 7. QUIT
+        try {
+          activeSocket.write('QUIT\r\n');
+          activeSocket.end();
+        } catch {
+          // ignore
+        }
+
+        if (!settled) {
+          settled = true;
+          resolve({ messageId: dataResp.lines[0] || `smtp-${Date.now()}` });
+        }
+      } catch (err: any) {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
+
+    if (options.secure) {
+      activeSocket = tls.connect(
+        {
+          host: options.host,
+          port: options.port,
+          servername: options.host,
+        },
+        () => {
+          // connected
+        }
+      );
+    } else {
+      activeSocket = net.connect({
+        host: options.host,
+        port: options.port,
+      });
+    }
+
+    attachDataListener(activeSocket);
+    runProtocol();
+  });
 }
 
 export default async function handler(req: any, res: any) {
@@ -154,7 +456,6 @@ export default async function handler(req: any, res: any) {
       'administracion@marraque.es'
     ).trim();
 
-    // Resolver destinatarios (incluye soporte para marcadores por defecto en servidor)
     let resolvedRawTo: string | string[] | undefined = rawTo;
     if (rawTo === '__DEFAULT_REPORT_RECIPIENT__') {
       resolvedRawTo =
@@ -221,25 +522,6 @@ export default async function handler(req: any, res: any) {
       (!isResend && !isBrevo && !isSendGrid && hasServerSmtp);
 
     if (useSmtp && smtpHost && smtpUser && smtpPass) {
-      const nodemailerMod: any = await import('nodemailer');
-      const createTransport = nodemailerMod.createTransport || nodemailerMod.default?.createTransport;
-      if (typeof createTransport !== 'function') {
-        throw new Error('No se pudo inicializar createTransport de nodemailer en el servidor.');
-      }
-
-      const transporter = createTransport({
-        host: smtpHost,
-        port: smtpPort,
-        secure: smtpSecure,
-        auth: {
-          user: smtpUser,
-          pass: smtpPass,
-        },
-        connectionTimeout: 12000,
-        greetingTimeout: 12000,
-        socketTimeout: 20000,
-      });
-
       const effectiveSmtpFrom =
         smtpHost.includes('gmail') || smtpUser.toLowerCase().includes('@gmail.com')
           ? `Áridos Marraque - Planta RCD <${smtpUser}>`
@@ -247,31 +529,79 @@ export default async function handler(req: any, res: any) {
           ? fromAddress
           : `Áridos Marraque - Planta RCD <${fromAddress}>`;
 
-      const mailOptions = {
-        from: effectiveSmtpFrom,
-        to: recipients.join(', '),
+      const envelopeFrom =
+        smtpHost.includes('gmail') || smtpUser.toLowerCase().includes('@gmail.com')
+          ? smtpUser
+          : fromAddress;
+
+      // Intentar nodemailer si está empaquetado; si no, usar cliente SMTP nativo node:tls / node:net sin dependencias
+      let createTransportFn: any = null;
+      try {
+        const nodemailerMod: any = await import('nodemailer');
+        createTransportFn = nodemailerMod.createTransport || nodemailerMod.default?.createTransport || null;
+      } catch {
+        createTransportFn = null;
+      }
+
+      if (typeof createTransportFn === 'function') {
+        const transporter = createTransportFn({
+          host: smtpHost,
+          port: smtpPort,
+          secure: smtpSecure,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 12000,
+          greetingTimeout: 12000,
+          socketTimeout: 20000,
+        });
+
+        const info = await transporter.sendMail({
+          from: effectiveSmtpFrom,
+          to: recipients.join(', '),
+          replyTo: fromAddress !== smtpUser ? fromAddress : undefined,
+          subject: subject || 'Notificación Planta RCD',
+          text: text || '',
+          html: html || `<pre>${text || ''}</pre>`,
+          attachments: cleanAttachments.map((att) => ({
+            filename: att.filename,
+            content: Buffer.from(att.content, 'base64'),
+            contentType: att.contentType,
+            ...(att.cid
+              ? {
+                  cid: att.cid,
+                  contentDisposition: 'inline' as const,
+                }
+              : {}),
+          })),
+        });
+
+        return res.status(200).json({
+          success: true,
+          provider: `SMTP (${smtpHost})`,
+          messageId: info.messageId,
+          message: `Correo enviado exitosamente a ${recipients.join(', ')} mediante SMTP (${smtpHost}).`,
+        });
+      }
+
+      const rawResult = await sendViaRawSmtp({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpSecure,
+        user: smtpUser,
+        pass: smtpPass,
+        envelopeFrom,
+        fromHeader: effectiveSmtpFrom,
+        toList: recipients,
         replyTo: fromAddress !== smtpUser ? fromAddress : undefined,
         subject: subject || 'Notificación Planta RCD',
         text: text || '',
         html: html || `<pre>${text || ''}</pre>`,
-        attachments: cleanAttachments.map((att) => ({
-          filename: att.filename,
-          content: Buffer.from(att.content, 'base64'),
-          contentType: att.contentType,
-          ...(att.cid
-            ? {
-                cid: att.cid,
-                contentDisposition: 'inline' as const,
-              }
-            : {}),
-        })),
-      };
+        attachments: cleanAttachments,
+      });
 
-      const info = await transporter.sendMail(mailOptions);
       return res.status(200).json({
         success: true,
-        provider: `SMTP (${smtpHost})`,
-        messageId: info.messageId,
+        provider: `SMTP Nativo (${smtpHost})`,
+        messageId: rawResult.messageId,
         message: `Correo enviado exitosamente a ${recipients.join(', ')} mediante SMTP (${smtpHost}).`,
       });
     }
