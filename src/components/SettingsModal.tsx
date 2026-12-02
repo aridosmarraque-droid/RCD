@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { X, Database, MessageSquare, Check, Copy, AlertTriangle, Save, Send, Sparkles, Server, Mail, RefreshCw, Terminal, Info, HelpCircle } from 'lucide-react';
+import { X, Database, MessageSquare, Check, Copy, AlertTriangle, Save, Send, Sparkles, Server, Mail, RefreshCw, Terminal, Info, HelpCircle, ShieldCheck, Calendar } from 'lucide-react';
 import { SupabaseService } from '../services/supabaseClient';
 import { UltramsgService } from '../services/ultramsgService';
-import { EmailService } from '../services/emailService';
+import { EmailService, EmailServerStatus } from '../services/emailService';
 import { RCDService } from '../services/rcdStorage';
 
 interface SettingsModalProps {
@@ -33,9 +33,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
   const [emailApiKey, setEmailApiKey] = useState('');
   const [emailFromAddress, setEmailFromAddress] = useState('');
   const [emailSignerAddress, setEmailSignerAddress] = useState('');
+  const [emailReportRecipient, setEmailReportRecipient] = useState('');
+  const [emailDailyReportEnabled, setEmailDailyReportEnabled] = useState(true);
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState('465');
+  const [smtpUser, setSmtpUser] = useState('');
+  const [smtpPass, setSmtpPass] = useState('');
+  const [smtpSecure, setSmtpSecure] = useState(true);
+  const [showSmtpSection, setShowSmtpSection] = useState(false);
+  const [serverEmailStatus, setServerEmailStatus] = useState<EmailServerStatus | null>(null);
+
   const [emailSaved, setEmailSaved] = useState(false);
   const [testEmailAddress, setTestEmailAddress] = useState('');
   const [testEmailStatus, setTestEmailStatus] = useState<{ loading: boolean; message?: string; success?: boolean }>({ loading: false });
+  const [testReportStatus, setTestReportStatus] = useState<{ loading: boolean; message?: string; success?: boolean }>({ loading: false });
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -53,9 +64,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
       setEmailApiKey(emailConfig.apiKey);
       setEmailFromAddress(emailConfig.fromAddress);
       setEmailSignerAddress(emailConfig.signerAddress);
+      setEmailReportRecipient(emailConfig.reportRecipient);
+      setEmailDailyReportEnabled(emailConfig.dailyReportEnabled);
+      setSmtpHost(emailConfig.smtpHost);
+      setSmtpPort(emailConfig.smtpPort || '465');
+      setSmtpUser(emailConfig.smtpUser);
+      setSmtpPass(emailConfig.smtpPass);
+      setSmtpSecure(emailConfig.smtpSecure);
+      if (emailConfig.smtpUser || emailConfig.smtpHost) {
+        setShowSmtpSection(true);
+      }
 
-      // Imprimir diagnóstico del servicio en la consola
-      EmailService.printDiagnosticToConsole();
+      EmailService.fetchServerStatus(true).then((status) => {
+        setServerEmailStatus(status);
+        if (!emailConfig.reportRecipient && status.defaultReportRecipient) {
+          setEmailReportRecipient(status.defaultReportRecipient);
+        }
+        EmailService.printDiagnosticToConsole();
+      });
     }
   }, [isOpen]);
 
@@ -85,7 +111,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
 
   const handleSaveEmail = (e: React.FormEvent) => {
     e.preventDefault();
-    EmailService.saveConfig(emailWebhookUrl, emailApiKey, emailFromAddress, emailSignerAddress);
+    EmailService.saveConfig(emailWebhookUrl, emailApiKey, emailFromAddress, emailSignerAddress, {
+      reportRecipient: emailReportRecipient,
+      dailyReportEnabled: emailDailyReportEnabled,
+      smtpHost,
+      smtpPort,
+      smtpUser,
+      smtpPass,
+      smtpSecure,
+    });
     setEmailSaved(true);
     setTimeout(() => setEmailSaved(false), 3000);
     EmailService.printDiagnosticToConsole();
@@ -94,21 +128,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
   const handleTriggerConsoleDiag = () => {
     EmailService.printDiagnosticToConsole();
     const config = EmailService.getConfig();
-    setDiagMessage(`Diagnóstico impreso en la consola F12. Remitente: ${config.fromAddress || 'Sin definir'}, Clave API: ${config.apiKey ? 'Configurada' : 'Vacía'}, Webhook: ${config.webhookUrl ? 'Configurado' : 'Vacío'}`);
+    const srv = serverEmailStatus?.serverConfigured ? serverEmailStatus.provider : 'No configurado';
+    setDiagMessage(
+      `Diagnóstico en consola F12. Servidor: ${srv} | Remitente: ${config.fromAddress} | Destinatario Informe: ${config.reportRecipient || 'Por defecto'}`
+    );
     setTimeout(() => setDiagMessage(null), 8000);
   };
 
-  const handleApplyPreset = (preset: 'brevo' | 'resend' | 'sendgrid' | 'webhook') => {
-    if (preset === 'brevo') {
+  const handleApplyPreset = (preset: 'gmail_smtp' | 'brevo' | 'resend' | 'sendgrid' | 'webhook') => {
+    if (preset === 'gmail_smtp') {
+      setShowSmtpSection(true);
+      setSmtpHost('smtp.gmail.com');
+      setSmtpPort('465');
+      setSmtpSecure(true);
+      setEmailWebhookUrl('');
+      setEmailApiKey('');
+    } else if (preset === 'brevo') {
+      setShowSmtpSection(false);
       setEmailWebhookUrl('');
       if (!emailFromAddress) setEmailFromAddress('administracion@marraque.es');
     } else if (preset === 'resend') {
+      setShowSmtpSection(false);
       setEmailWebhookUrl('https://api.resend.com/emails');
       if (!emailFromAddress) setEmailFromAddress('onboarding@resend.dev');
     } else if (preset === 'sendgrid') {
+      setShowSmtpSection(false);
       setEmailWebhookUrl('');
       if (!emailFromAddress) setEmailFromAddress('administracion@marraque.es');
     } else if (preset === 'webhook') {
+      setShowSmtpSection(false);
       setEmailWebhookUrl('https://hook.eu1.make.com/tu-webhook-o-zapier');
     }
   };
@@ -128,18 +176,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
   };
 
   const handleSendTestEmail = async () => {
-    if (!testEmailAddress) return;
+    const target = (testEmailAddress || emailReportRecipient || emailSignerAddress || '').trim();
+    if (!target) return;
     setTestEmailStatus({ loading: true, message: 'Enviando petición a través del servidor (/api/send-email)...' });
     const res = await EmailService.sendEmail({
-      to: testEmailAddress,
+      to: target,
       subject: '🧪 [Planta RCD] Prueba de Notificación por Correo Electrónico',
-      textBody: 'Prueba de integración con el servicio de Correo Electrónico / Webhook RCD completada con éxito.',
-      htmlBody: '<h3>🧪 Áridos Marraque - Planta RCD</h3><p>Prueba de integración con el servicio de Correo Electrónico / Webhook RCD completada con éxito. ¡Las notificaciones automáticas de albaranes y certificados están operativas!</p>',
+      textBody: 'Prueba de integración con el servicio de Correo Electrónico RCD completada con éxito.',
+      htmlBody:
+        '<h3>🧪 Áridos Marraque - Planta RCD</h3><p>Prueba de integración con el servicio de Correo Electrónico RCD completada con éxito. ¡Las notificaciones automáticas de albaranes, certificados e informes diarios están operativas!</p>',
     });
     if (res.success) {
-      setTestEmailStatus({ loading: false, success: true, message: res.message || `¡Notificación de correo enviada con éxito a ${testEmailAddress}!` });
+      setTestEmailStatus({
+        loading: false,
+        success: true,
+        message: res.message || `¡Correo de prueba enviado con éxito a ${target}!`,
+      });
     } else {
       setTestEmailStatus({ loading: false, success: false, message: `Error: ${res.error}` });
+    }
+  };
+
+  const handleSendManualDailyReport = async () => {
+    const target = (testEmailAddress || emailReportRecipient || '').trim() || undefined;
+    setTestReportStatus({
+      loading: true,
+      message: 'Recopilando albaranes e hidratando fotografías del último día con entradas...',
+    });
+    const res = await RCDService.sendLastDayEntriesReportManual(target);
+    if (res.success) {
+      setTestReportStatus({
+        loading: false,
+        success: true,
+        message: `¡Informe enviado (${res.provider || 'Servidor'})! Jornada: ${res.reportDate} · ${res.totalEntries} entradas · ${res.totalPhotos} fotos adjuntas (${res.partsSent} correo/s).`,
+      });
+    } else {
+      setTestReportStatus({
+        loading: false,
+        success: false,
+        message: `Error al enviar informe: ${res.error}`,
+      });
     }
   };
 
@@ -581,52 +657,104 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
           {activeTab === 'email' && (
             <div className="space-y-6">
 
-              <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-4 text-xs text-emerald-300 space-y-2">
-                <div className="flex items-center space-x-2 font-bold text-sm text-emerald-400">
-                  <Mail className="w-4 h-4" />
-                  <span>Notificaciones de Albarán por Correo Electrónico</span>
-                </div>
-                <p>
-                  Cada vez que un operario registra una entrada de vehículo en planta, el sistema envía una notificación automática por correo electrónico al cliente (si la opción de Email está activada en su ficha de cliente y tiene registrado su correo).
-                </p>
-                <div className="flex items-center justify-between pt-1">
-                  <span className="text-[11px] text-slate-400">
-                    💡 Los avisos se procesan mediante el servidor backend (<code className="text-emerald-300">/api/send-email</code>) para evitar bloqueos CORS.
-                  </span>
+              {/* Estado del servidor Vercel / Node.js */}
+              <div className={`rounded-xl p-4 text-xs border space-y-2 ${
+                serverEmailStatus?.serverConfigured
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+              }`}>
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center space-x-2 font-bold text-sm">
+                    <ShieldCheck className="w-4 h-4 shrink-0" />
+                    <span>
+                      {serverEmailStatus?.serverConfigured
+                        ? `Servidor de Correo Activo: ${serverEmailStatus.provider}`
+                        : 'Variables de Correo en Servidor (Vercel): No detectadas'}
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={handleTriggerConsoleDiag}
                     className="flex items-center space-x-1.5 bg-slate-900 hover:bg-slate-800 text-emerald-400 border border-emerald-500/30 px-2.5 py-1 rounded text-[11px] font-mono transition"
-                    title="Abre la consola de desarrollo (F12) para ver el informe detallado"
                   >
                     <Terminal className="w-3.5 h-3.5" />
-                    <span>Ver Diagnóstico en Consola (F12)</span>
+                    <span>Diagnóstico (F12)</span>
                   </button>
                 </div>
+                <p className="text-[11px] opacity-90">
+                  {serverEmailStatus?.serverConfigured
+                    ? 'El envío funciona automáticamente desde cualquier dispositivo (ordenador de oficina o móviles de operarios) usando las credenciales del servidor.'
+                    : 'Para que funcione desde cualquier móvil sin configurar cada dispositivo, añade en Vercel Environment Variables: GMAIL_USER + GMAIL_APP_PASSWORD (o SMTP_HOST/SMTP_USER/SMTP_PASS, o RESEND_API_KEY / BREVO_API_KEY) y DAILY_REPORT_EMAIL.'}
+                </p>
                 {diagMessage && (
-                  <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 p-2 rounded">
+                  <p className="text-[11px] text-amber-300 bg-slate-950/60 border border-amber-500/20 p-2 rounded">
                     {diagMessage}
                   </p>
                 )}
+              </div>
+
+              {/* Informe Diario Automático */}
+              <div className="bg-sky-500/10 border border-sky-500/30 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center space-x-2 text-sky-400 font-bold text-sm">
+                    <Calendar className="w-4 h-4 shrink-0" />
+                    <span>Informe Automático del Último Día con Entradas (con Fotos)</span>
+                  </div>
+                  <label className="flex items-center space-x-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={emailDailyReportEnabled}
+                      onChange={(e) => setEmailDailyReportEnabled(e.target.checked)}
+                      className="w-4 h-4 rounded accent-emerald-500"
+                    />
+                    <span className="text-xs font-bold text-white">
+                      {emailDailyReportEnabled ? 'Activado' : 'Desactivado'}
+                    </span>
+                  </label>
+                </div>
+                <p className="text-xs text-slate-300">
+                  Al registrar el <strong>primer albarán del día</strong>, la aplicación enviará automáticamente por correo todas las entradas del <strong>último día en que hubo movimientos</strong>, incluyendo todos los datos de los albaranes y sus fotos adjuntas.
+                </p>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">
+                    Destinatario(s) del Informe Diario (separados por coma si son varios)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="aridosmarraque@gmail.com, administracion@marraque.es"
+                    value={emailReportRecipient}
+                    onChange={(e) => setEmailReportRecipient(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 font-mono"
+                  />
+                </div>
               </div>
 
               {/* Quick Presets Selector */}
               <div className="bg-slate-950 p-3 border border-slate-800 rounded-xl space-y-2">
                 <span className="text-xs font-semibold text-slate-300 flex items-center space-x-1.5">
                   <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Configuración Rápida por Proveedor (Opciones gratuitas y webhook):</span>
+                  <span>Configuración Rápida por Proveedor:</span>
                 </span>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => handleApplyPreset('gmail_smtp')}
+                    className="bg-slate-900 hover:bg-slate-800 text-left p-2 rounded-lg border border-emerald-500/40 hover:border-emerald-400 transition group"
+                  >
+                    <div className="font-bold text-emerald-400 flex items-center justify-between">
+                      <span>Gmail SMTP</span>
+                      <span className="text-[9px] bg-emerald-500/20 text-emerald-300 px-1 rounded">Recomendado</span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">smtp.gmail.com + Contraseña App</div>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => handleApplyPreset('brevo')}
                     className="bg-slate-900 hover:bg-slate-800 text-left p-2 rounded-lg border border-slate-700 hover:border-emerald-500/50 transition group"
                   >
-                    <div className="font-bold text-white group-hover:text-emerald-400 flex items-center justify-between">
-                      <span>Brevo (Sendinblue)</span>
-                      <span className="text-[9px] bg-emerald-500/20 text-emerald-300 px-1 rounded">Gratis</span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">300 emails/día gratis. Clave (xkeysib-...)</div>
+                    <div className="font-bold text-white group-hover:text-emerald-400">Brevo</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">300/día gratis (xkeysib-...)</div>
                   </button>
 
                   <button
@@ -635,7 +763,7 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
                     className="bg-slate-900 hover:bg-slate-800 text-left p-2 rounded-lg border border-slate-700 hover:border-emerald-500/50 transition group"
                   >
                     <div className="font-bold text-white group-hover:text-emerald-400">Resend</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">API Key (re_...). Requiere dominio o test.</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">API Key (re_...)</div>
                   </button>
 
                   <button
@@ -644,7 +772,7 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
                     className="bg-slate-900 hover:bg-slate-800 text-left p-2 rounded-lg border border-slate-700 hover:border-emerald-500/50 transition group"
                   >
                     <div className="font-bold text-white group-hover:text-emerald-400">SendGrid</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">API Key (SG....) de Twilio SendGrid</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">API Key (SG....)</div>
                   </button>
 
                   <button
@@ -652,8 +780,8 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
                     onClick={() => handleApplyPreset('webhook')}
                     className="bg-slate-900 hover:bg-slate-800 text-left p-2 rounded-lg border border-slate-700 hover:border-emerald-500/50 transition group"
                   >
-                    <div className="font-bold text-white group-hover:text-emerald-400">Webhook / Make</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">Zapier, Make, n8n, Apps Script</div>
+                    <div className="font-bold text-white group-hover:text-emerald-400">Webhook</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">Make / Zapier / n8n</div>
                   </button>
                 </div>
               </div>
@@ -661,46 +789,102 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
               <form onSubmit={handleSaveEmail} className="bg-slate-950 p-4 border border-slate-800 rounded-xl space-y-4">
                 <h3 className="text-sm font-bold text-white flex items-center justify-between">
                   <span>Parámetros del Servicio de Correo</span>
-                  <span className="text-xs bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                    ● Listo para configurar
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSmtpSection((v) => !v)}
+                    className="text-xs text-sky-400 hover:text-sky-300 underline"
+                  >
+                    {showSmtpSection ? 'Ocultar Ajustes SMTP / Gmail' : 'Configurar SMTP / Gmail manual'}
+                  </button>
                 </h3>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Correo Emisor de la Planta (From)
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="administracion@marraque.es"
-                    value={emailFromAddress}
-                    onChange={(e) => setEmailFromAddress(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
-                  />
-                  <p className="text-[11px] text-slate-400 mt-1">
-                    Dirección que verán los clientes como remitente. Si usa Resend en modo pruebas sin verificar dominio, puede usar temporalmente <code className="text-emerald-400">onboarding@resend.dev</code>.
-                  </p>
+                {showSmtpSection && (
+                  <div className="bg-slate-900/70 border border-slate-700 rounded-xl p-3 space-y-3">
+                    <div className="text-xs font-bold text-emerald-400">Credenciales SMTP / Gmail (Nodemailer)</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">Servidor SMTP (Host)</label>
+                        <input
+                          type="text"
+                          placeholder="smtp.gmail.com"
+                          value={smtpHost}
+                          onChange={(e) => setSmtpHost(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">Puerto</label>
+                        <input
+                          type="text"
+                          placeholder="465"
+                          value={smtpPort}
+                          onChange={(e) => {
+                            setSmtpPort(e.target.value);
+                            setSmtpSecure(e.target.value.trim() === '465');
+                          }}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">Usuario / Cuenta Gmail</label>
+                        <input
+                          type="email"
+                          placeholder="tuempresa@gmail.com"
+                          value={smtpUser}
+                          onChange={(e) => setSmtpUser(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">Contraseña de Aplicación (16 letras)</label>
+                        <input
+                          type="password"
+                          placeholder="xxxx xxxx xxxx xxxx"
+                          value={smtpPass}
+                          onChange={(e) => setSmtpPass(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-slate-400">
+                      Si usas Gmail, crea una <strong>Contraseña de aplicación</strong> en Cuenta de Google → Seguridad → Verificación en 2 pasos → Contraseñas de aplicaciones.
+                    </p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Correo Emisor de la Planta (From)
+                    </label>
+                    <input
+                      type="email"
+                      placeholder="administracion@marraque.es"
+                      value={emailFromAddress}
+                      onChange={(e) => setEmailFromAddress(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">
+                      Responsable de Firma de Certificados
+                    </label>
+                    <input
+                      type="email"
+                      placeholder="administracion@marraque.es"
+                      value={emailSignerAddress}
+                      onChange={(e) => setEmailSignerAddress(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
+                    />
+                  </div>
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Correo del Responsable de Firma de Certificados (Aviso de firma pendiente)
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="administracion@marraque.es"
-                    value={emailSignerAddress}
-                    onChange={(e) => setEmailSignerAddress(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
-                  />
-                  <p className="text-[11px] text-amber-400 mt-1">
-                     Recibirá un correo automático cada vez que un cliente solicite un certificado desde el portal para proceder a su firma digital.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Clave de API / Token de Autenticación
+                    Clave de API (Opcional si ya usas SMTP o Variables de Vercel)
                   </label>
                   <input
                     type="password"
@@ -709,9 +893,6 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
                     onChange={(e) => setEmailApiKey(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
                   />
-                  <p className="text-[11px] text-slate-400 mt-1">
-                    El servidor detecta automáticamente el proveedor según el formato de la clave (<code className="text-emerald-400">xkeysib-</code> = Brevo, <code className="text-emerald-400">re_</code> = Resend, <code className="text-emerald-400">SG.</code> = SendGrid).
-                  </p>
                 </div>
 
                 <div>
@@ -745,37 +926,54 @@ CREATE POLICY "Acceso rcd_users" ON public.rcd_users FOR ALL USING (true) WITH C
                 </div>
               </form>
 
-              {/* Test Email Box */}
+              {/* Test Email & Manual Report Box */}
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
                 <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center justify-between">
-                  <span>Probar Envío de Correo Electrónico</span>
-                  <span className="text-[10px] text-slate-400 normal-case">Presione F12 en su navegador para ver la traza completa</span>
+                  <span>Probar Envío de Correo e Informe Diario</span>
+                  <span className="text-[10px] text-slate-400 normal-case">Usa el campo inferior o el destinatario del informe</span>
                 </h4>
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     type="email"
-                    placeholder="administracion@marraque.es o su email personal de prueba"
+                    placeholder={emailReportRecipient || 'aridosmarraque@gmail.com'}
                     value={testEmailAddress}
                     onChange={(e) => setTestEmailAddress(e.target.value)}
                     className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
                   />
                   <button
                     type="button"
-                    disabled={testEmailStatus.loading || !testEmailAddress}
+                    disabled={testEmailStatus.loading || (!testEmailAddress && !emailReportRecipient && !emailSignerAddress)}
                     onClick={handleSendTestEmail}
-                    className="flex items-center space-x-2 bg-slate-800 hover:bg-slate-700 text-emerald-400 font-bold px-4 py-2 rounded-lg text-xs transition border border-slate-700 disabled:opacity-50"
+                    className="flex items-center justify-center space-x-2 bg-slate-800 hover:bg-slate-700 text-emerald-400 font-bold px-4 py-2 rounded-lg text-xs transition border border-slate-700 disabled:opacity-50"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>{testEmailStatus.loading ? 'Enviando...' : 'Probar Envío Email'}</span>
+                    <span>{testEmailStatus.loading ? 'Enviando...' : 'Probar Email Simple'}</span>
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  disabled={testReportStatus.loading}
+                  onClick={handleSendManualDailyReport}
+                  className="w-full flex items-center justify-center space-x-2 bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 font-bold px-4 py-2.5 rounded-lg text-xs transition disabled:opacity-50"
+                >
+                  <Mail className="w-4 h-4" />
+                  <span>
+                    {testReportStatus.loading
+                      ? 'Generando y enviando informe con fotos...'
+                      : 'Enviar Ahora Informe del Último Día con Entradas y Fotos'}
+                  </span>
+                </button>
 
                 {testEmailStatus.message && (
                   <div className={`text-xs p-3 rounded-lg border ${testEmailStatus.success ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300' : 'bg-rose-500/10 border-rose-500/20 text-rose-300'}`}>
                     <p className="font-semibold">{testEmailStatus.message}</p>
-                    <p className="text-[10px] text-slate-400 mt-1">
-                      💡 Puede abrir las herramientas de desarrollador del navegador (F12 o Clic Derecho -&gt; Inspeccionar -&gt; pestaña Consola) para ver los registros detallados de red y la respuesta exacta del proveedor.
-                    </p>
+                  </div>
+                )}
+
+                {testReportStatus.message && (
+                  <div className={`text-xs p-3 rounded-lg border ${testReportStatus.success ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300' : testReportStatus.loading ? 'bg-sky-500/10 border-sky-500/20 text-sky-300' : 'bg-rose-500/10 border-rose-500/20 text-rose-300'}`}>
+                    <p className="font-semibold">{testReportStatus.message}</p>
                   </div>
                 )}
               </div>
