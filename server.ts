@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import nodemailer from 'nodemailer';
 
 const ALBARAN_PROMPT = `Actúa como un sistema experto de OCR y visión artificial de máxima precisión especializado en los albaranes de entrega y pesaje de la empresa "ÁRIDOS MARRAQUE S.L." (y plantas de valorización de RCD / canteras de áridos).
 
@@ -38,8 +39,9 @@ Todos los albaranes siguen una estructura visual estándar idéntica dividida en
    - "Transportista : [CIF] [NOMBRE EMPRESA O CONDUCTOR]" (ej: "B04221487 ANGEL ARTES SANCHEZ S.L.").
    - "Tara camion : 13,600 TONELADAS".
 
-6. BLOQUE "Datos Destino":
-   - Población, obra, calle o municipio de destino indicado en el albarán (ej: "PECHINA", "ALMERIA", "RIOJA", "OBRA RESIDENCIAL").
+6. BLOQUE "Datos Destino" / "Origen del Destino":
+   - En el papel puede figurar rotulado como "Datos Destino" o como "Origen del Destino" (u "Origen del Residuo").
+   - A continuación figura la población, obra, calle o municipio (ej: "PECHINA", "ALMERIA", "RIOJA", "OBRA RESIDENCIAL").
    - En el contexto de la planta de reciclaje RCD, este dato corresponde al ORIGEN / PROCEDENCIA DEL RESIDUO.
 
 Extrae la información con absoluta fidelidad y devuélvela ÚNICAMENTE en este formato JSON estricto:
@@ -54,8 +56,8 @@ Extrae la información con absoluta fidelidad y devuélvela ÚNICAMENTE en este 
   "licensePlate": "Matrícula completa del vehículo (ej: 1885HGF/R0549BDR)",
   "date": "2026-09-02",
   "time": "HH:MM si figura, o string vacío",
-  "origin": "Texto exacto del campo 'Datos Destino' (población, obra o municipio, ej: PECHINA). Se almacena como origen del residuo",
-  "destination": "Mismo texto exacto del campo 'Datos Destino'",
+  "origin": "Texto exacto que figura tras 'Datos Destino' u 'Origen del Destino' (población, obra o municipio, ej: PECHINA). Se almacena como origen del residuo",
+  "destination": "Mismo texto exacto que origin",
   "notes": "Transportista o notas adicionales si figuran (ej: Transportista: ANGEL ARTES SANCHEZ S.L.)"
 }`;
 
@@ -296,6 +298,12 @@ async function startServer() {
             cleanText = jsonMatch[0];
           }
           const parsed = JSON.parse(cleanText);
+          if (!parsed.origin && (parsed.destination || parsed.origen || parsed.datosDestino || parsed.origenDelDestino)) {
+            parsed.origin = parsed.destination || parsed.origen || parsed.datosDestino || parsed.origenDelDestino;
+          }
+          if (!parsed.destination && parsed.origin) {
+            parsed.destination = parsed.origin;
+          }
           return res.json(parsed);
         } catch (pErr) {
           console.error('JSON parse error from Gemini:', pErr);
@@ -310,88 +318,359 @@ async function startServer() {
     }
   });
 
-  // API Route: Envío de Correo Electrónico / Webhook (sin restricciones de CORS de navegador)
+  const isBlockedWebhookUrl = (rawUrl: string): boolean => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host === '[::1]' ||
+        host.endsWith('.local') ||
+        host.startsWith('169.254.') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  // API Route: Estado de configuración de correo en el servidor (sin exponer secretos)
+  app.get('/api/email-status', (_req, res) => {
+    const smtpUser = (
+      process.env.SMTP_USER ||
+      process.env.GMAIL_USER ||
+      process.env.EMAIL_USER ||
+      process.env.MAIL_USER ||
+      ''
+    ).trim();
+    const smtpPass = (
+      process.env.SMTP_PASS ||
+      process.env.GMAIL_APP_PASSWORD ||
+      process.env.GMAIL_PASS ||
+      process.env.EMAIL_PASS ||
+      process.env.MAIL_PASS ||
+      ''
+    ).trim();
+    const smtpHost = (
+      process.env.SMTP_HOST ||
+      process.env.EMAIL_HOST ||
+      process.env.MAIL_HOST ||
+      (smtpUser.toLowerCase().includes('@gmail.com') || process.env.GMAIL_USER || process.env.GMAIL_APP_PASSWORD
+        ? 'smtp.gmail.com'
+        : '')
+    ).trim();
+    const apiKey = (
+      process.env.EMAIL_API_KEY ||
+      process.env.RESEND_API_KEY ||
+      process.env.BREVO_API_KEY ||
+      process.env.SENDGRID_API_KEY ||
+      ''
+    ).trim();
+    const webhook = (process.env.EMAIL_WEBHOOK_URL || process.env.WEBHOOK_URL || '').trim();
+
+    let provider = 'Sin configurar en servidor';
+    let serverConfigured = false;
+    if (apiKey.startsWith('re_') || process.env.RESEND_API_KEY) {
+      provider = 'Resend (Variables de Servidor)';
+      serverConfigured = true;
+    } else if (apiKey.startsWith('xkeysib-') || process.env.BREVO_API_KEY) {
+      provider = 'Brevo (Variables de Servidor)';
+      serverConfigured = true;
+    } else if (apiKey.startsWith('SG.') || process.env.SENDGRID_API_KEY) {
+      provider = 'SendGrid (Variables de Servidor)';
+      serverConfigured = true;
+    } else if (smtpUser && smtpPass && smtpHost) {
+      provider = `SMTP (${smtpHost})`;
+      serverConfigured = true;
+    } else if (webhook) {
+      provider = 'Webhook (Variables de Servidor)';
+      serverConfigured = true;
+    }
+
+    const defaultFrom = (process.env.EMAIL_FROM_ADDRESS || smtpUser || 'administracion@marraque.es').trim();
+    const defaultSignerAddress = (
+      process.env.EMAIL_SIGNER_ADDRESS ||
+      smtpUser ||
+      defaultFrom ||
+      'administracion@marraque.es'
+    ).trim();
+    const defaultReportRecipient = (
+      process.env.DAILY_REPORT_EMAIL ||
+      process.env.EMAIL_REPORT_TO ||
+      process.env.REPORT_EMAIL ||
+      defaultSignerAddress ||
+      smtpUser ||
+      defaultFrom ||
+      'administracion@marraque.es'
+    ).trim();
+
+    res.json({
+      serverConfigured,
+      provider,
+      defaultFrom,
+      defaultSignerAddress,
+      defaultReportRecipient,
+    });
+  });
+
+  // API Route: Envío de Correo Electrónico (SMTP Nodemailer / Resend / Brevo / SendGrid / Webhook)
   app.post('/api/send-email', async (req, res) => {
     try {
-      const { to, from, subject, html, text, webhookUrl, apiKey } = req.body || {};
+      const {
+        to: rawTo,
+        from,
+        subject,
+        html,
+        text,
+        webhookUrl,
+        apiKey,
+        smtpConfig,
+        attachments,
+      } = req.body || {};
 
-      if (!to) {
-        return res.status(400).json({ error: 'El campo "to" (destinatario) es obligatorio.' });
+      const smtpUser = (
+        smtpConfig?.user ||
+        process.env.SMTP_USER ||
+        process.env.GMAIL_USER ||
+        process.env.EMAIL_USER ||
+        process.env.MAIL_USER ||
+        ''
+      ).trim();
+
+      const smtpPass = (
+        smtpConfig?.pass ||
+        process.env.SMTP_PASS ||
+        process.env.GMAIL_APP_PASSWORD ||
+        process.env.GMAIL_PASS ||
+        process.env.EMAIL_PASS ||
+        process.env.MAIL_PASS ||
+        ''
+      ).trim();
+
+      const rawHost = (
+        smtpConfig?.host ||
+        process.env.SMTP_HOST ||
+        process.env.EMAIL_HOST ||
+        process.env.MAIL_HOST ||
+        ''
+      ).trim();
+
+      const smtpHost =
+        rawHost ||
+        (smtpUser.toLowerCase().includes('@gmail.com') || process.env.GMAIL_USER || process.env.GMAIL_APP_PASSWORD
+          ? 'smtp.gmail.com'
+          : '');
+
+      const defaultPort = smtpHost.includes('gmail') ? 465 : 587;
+      const smtpPort =
+        Number(smtpConfig?.port || process.env.SMTP_PORT || process.env.EMAIL_PORT || process.env.MAIL_PORT || defaultPort) ||
+        defaultPort;
+      const smtpSecure =
+        smtpConfig?.secure !== undefined
+          ? Boolean(smtpConfig.secure)
+          : process.env.SMTP_SECURE !== undefined
+          ? process.env.SMTP_SECURE === 'true'
+          : smtpPort === 465;
+
+      const fromAddress = (from || process.env.EMAIL_FROM_ADDRESS || smtpUser || 'administracion@marraque.es').trim();
+
+      let resolvedRawTo: string | string[] | undefined = rawTo;
+      if (rawTo === '__DEFAULT_REPORT_RECIPIENT__') {
+        resolvedRawTo =
+          process.env.DAILY_REPORT_EMAIL ||
+          process.env.EMAIL_REPORT_TO ||
+          process.env.REPORT_EMAIL ||
+          process.env.EMAIL_SIGNER_ADDRESS ||
+          smtpUser ||
+          fromAddress ||
+          'administracion@marraque.es';
+      } else if (rawTo === '__DEFAULT_SIGNER_RECIPIENT__') {
+        resolvedRawTo =
+          process.env.EMAIL_SIGNER_ADDRESS ||
+          process.env.DAILY_REPORT_EMAIL ||
+          smtpUser ||
+          fromAddress ||
+          'administracion@marraque.es';
       }
 
-      const targetApiKey = (apiKey || process.env.EMAIL_API_KEY || process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.SENDGRID_API_KEY || '').trim();
-      let targetWebhook = (webhookUrl || process.env.EMAIL_WEBHOOK_URL || process.env.WEBHOOK_URL || '').trim();
-      const fromAddress = (from || process.env.EMAIL_FROM_ADDRESS || 'administracion@marraque.es').trim();
+      const recipients = (
+        Array.isArray(resolvedRawTo) ? resolvedRawTo : typeof resolvedRawTo === 'string' ? resolvedRawTo.split(/[,;]+/) : []
+      )
+        .map((r) => r.trim())
+        .filter((r) => r.length > 3 && r.includes('@'));
 
-      console.log('\n==================================================');
-      console.log(`📧 [Servidor /api/send-email] Petición de envío de correo`);
-      console.log(`• Destinatario: ${to}`);
-      console.log(`• Remitente:    ${fromAddress}`);
-      console.log(`• Asunto:       ${subject}`);
-      console.log(`• Webhook:      ${targetWebhook || '(No especificado)'}`);
-      console.log(`• API Key:      ${targetApiKey ? `${targetApiKey.slice(0, 6)}... (${targetApiKey.length} caracteres)` : '(No configurada)'}`);
+      if (recipients.length === 0) {
+        return res.status(400).json({ success: false, error: 'El campo "to" (destinatario válido) es obligatorio.' });
+      }
 
-      // 1. Detectar Proveedor
-      let providerName = 'Desconocido';
-      let requestUrl = '';
-      let requestHeaders: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      let requestPayload: any = null;
+      const targetApiKey = (
+        apiKey ||
+        process.env.EMAIL_API_KEY ||
+        process.env.RESEND_API_KEY ||
+        process.env.BREVO_API_KEY ||
+        process.env.SENDGRID_API_KEY ||
+        ''
+      ).trim();
+      const targetWebhook = (webhookUrl || process.env.EMAIL_WEBHOOK_URL || process.env.WEBHOOK_URL || '').trim();
 
+      const cleanAttachments = Array.isArray(attachments)
+        ? attachments
+            .filter((a: any) => a && a.filename && a.content)
+            .map((a: any) => {
+              const raw = String(a.content);
+              const idx = raw.indexOf('base64,');
+              return {
+                filename: String(a.filename).slice(0, 120),
+                content: idx !== -1 ? raw.slice(idx + 7).trim() : raw.trim(),
+                contentType: a.contentType || 'image/jpeg',
+                cid: a.cid ? String(a.cid) : undefined,
+              };
+            })
+        : [];
+
+      const hasExplicitClientSmtp = Boolean(smtpConfig?.user && smtpConfig?.pass);
+      const hasServerSmtp = Boolean(smtpUser && smtpPass && smtpHost);
       const isResend = targetApiKey.startsWith('re_') || targetWebhook.includes('resend.com');
       const isBrevo = targetApiKey.startsWith('xkeysib-') || targetWebhook.includes('brevo.com') || targetWebhook.includes('sendinblue.com');
       const isSendGrid = targetApiKey.startsWith('SG.') || targetWebhook.includes('sendgrid.com');
 
+      const useSmtp = hasExplicitClientSmtp || (!isResend && !isBrevo && !isSendGrid && hasServerSmtp);
+
+      console.log('\n==================================================');
+      console.log(`📧 [Servidor /api/send-email] Destinatarios: ${recipients.join(', ')} | Asunto: ${subject}`);
+      console.log(`• Adjuntos: ${cleanAttachments.length} | SMTP: ${useSmtp ? smtpHost : 'No'}`);
+
+      if (useSmtp && smtpHost && smtpUser && smtpPass) {
+        const transporter = nodemailer.createTransport({
+          host: smtpHost,
+          port: smtpPort,
+          secure: smtpSecure,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 12000,
+          greetingTimeout: 12000,
+          socketTimeout: 20000,
+        });
+
+        const effectiveSmtpFrom =
+          smtpHost.includes('gmail') || smtpUser.toLowerCase().includes('@gmail.com')
+            ? `Áridos Marraque - Planta RCD <${smtpUser}>`
+            : fromAddress.includes('<')
+            ? fromAddress
+            : `Áridos Marraque - Planta RCD <${fromAddress}>`;
+
+        const info = await transporter.sendMail({
+          from: effectiveSmtpFrom,
+          to: recipients.join(', '),
+          replyTo: fromAddress !== smtpUser ? fromAddress : undefined,
+          subject: subject || 'Notificación Planta RCD',
+          text: text || '',
+          html: html || `<pre>${text || ''}</pre>`,
+          attachments: cleanAttachments.map((att) => ({
+            filename: att.filename,
+            content: Buffer.from(att.content, 'base64'),
+            contentType: att.contentType,
+            ...(att.cid ? { cid: att.cid, contentDisposition: 'inline' as const } : {}),
+          })),
+        });
+
+        console.log(`✅ [Servidor SMTP] Enviado (${info.messageId})`);
+        console.log('==================================================\n');
+        return res.json({
+          success: true,
+          provider: `SMTP (${smtpHost})`,
+          messageId: info.messageId,
+          message: `Correo enviado exitosamente a ${recipients.join(', ')} mediante SMTP (${smtpHost}).`,
+        });
+      }
+
+      let providerName = 'Desconocido';
+      let requestUrl = '';
+      const requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      let requestPayload: any = null;
+
       if (isResend) {
         providerName = 'Resend (resend.com)';
-        requestUrl = targetWebhook && targetWebhook.startsWith('http') ? targetWebhook : 'https://api.resend.com/emails';
+        requestUrl =
+          targetWebhook && targetWebhook.startsWith('http') && !isBlockedWebhookUrl(targetWebhook)
+            ? targetWebhook
+            : 'https://api.resend.com/emails';
         requestHeaders['Authorization'] = `Bearer ${targetApiKey}`;
-        
-        // En Resend: si el remitente no es un dominio verificado o es una cuenta de prueba, se puede usar onboarding@resend.dev
         const effectiveFrom = fromAddress.includes('@') ? fromAddress : 'onboarding@resend.dev';
         requestPayload = {
           from: effectiveFrom.includes('<') ? effectiveFrom : `Áridos Marraque <${effectiveFrom}>`,
-          to: Array.isArray(to) ? to : [to],
+          to: recipients,
           subject: subject || 'Notificación Planta RCD',
           html: html || '',
           text: text || '',
+          ...(cleanAttachments.length > 0
+            ? {
+                attachments: cleanAttachments.map((a) => ({
+                  filename: a.filename,
+                  content: a.content,
+                  ...(a.cid ? { content_id: a.cid } : {}),
+                })),
+              }
+            : {}),
         };
       } else if (isBrevo) {
         providerName = 'Brevo / Sendinblue (api.brevo.com)';
-        requestUrl = targetWebhook && targetWebhook.startsWith('http') ? targetWebhook : 'https://api.brevo.com/v3/smtp/email';
+        requestUrl =
+          targetWebhook && targetWebhook.startsWith('http') && !isBlockedWebhookUrl(targetWebhook)
+            ? targetWebhook
+            : 'https://api.brevo.com/v3/smtp/email';
         requestHeaders['api-key'] = targetApiKey;
         requestPayload = {
-          sender: {
-            name: 'Áridos Marraque - Planta RCD',
-            email: fromAddress,
-          },
-          to: [
-            {
-              email: to,
-              name: to.split('@')[0],
-            },
-          ],
+          sender: { name: 'Áridos Marraque - Planta RCD', email: fromAddress },
+          to: recipients.map((email) => ({ email, name: email.split('@')[0] })),
           subject: subject || 'Notificación Planta RCD',
-          htmlContent: html || `<pre>${text}</pre>`,
+          htmlContent: html || `<pre>${text || ''}</pre>`,
           textContent: text || '',
+          ...(cleanAttachments.length > 0
+            ? {
+                attachment: cleanAttachments.map((a) => ({ name: a.filename, content: a.content })),
+              }
+            : {}),
         };
       } else if (isSendGrid) {
         providerName = 'SendGrid (api.sendgrid.com)';
-        requestUrl = targetWebhook && targetWebhook.startsWith('http') ? targetWebhook : 'https://api.sendgrid.com/v3/mail/send';
+        requestUrl =
+          targetWebhook && targetWebhook.startsWith('http') && !isBlockedWebhookUrl(targetWebhook)
+            ? targetWebhook
+            : 'https://api.sendgrid.com/v3/mail/send';
         requestHeaders['Authorization'] = `Bearer ${targetApiKey}`;
         requestPayload = {
-          personalizations: [{ to: [{ email: to }] }],
+          personalizations: [{ to: recipients.map((email) => ({ email })) }],
           from: { email: fromAddress, name: 'Áridos Marraque - Planta RCD' },
           subject: subject || 'Notificación Planta RCD',
-          content: [
-            {
-              type: 'text/html',
-              value: html || text || 'Notificación Planta RCD',
-            },
-          ],
+          content: [{ type: 'text/html', value: html || text || 'Notificación Planta RCD' }],
+          ...(cleanAttachments.length > 0
+            ? {
+                attachments: cleanAttachments.map((a) => ({
+                  content: a.content,
+                  filename: a.filename,
+                  type: a.contentType,
+                  disposition: a.cid ? 'inline' : 'attachment',
+                  ...(a.cid ? { content_id: a.cid } : {}),
+                })),
+              }
+            : {}),
         };
       } else if (targetWebhook && targetWebhook.startsWith('http')) {
+        if (isBlockedWebhookUrl(targetWebhook)) {
+          return res.status(400).json({
+            success: false,
+            error: 'La URL de webhook proporcionada no está permitida.',
+          });
+        }
         providerName = 'Webhook Personalizado / Make / Zapier / n8n / Apps Script';
         requestUrl = targetWebhook;
         if (targetApiKey) {
@@ -400,40 +679,32 @@ async function startServer() {
           requestHeaders['x-api-key'] = targetApiKey;
         }
         requestPayload = {
-          to,
-          email: to,
-          recipient: to,
+          to: recipients.join(', '),
+          recipients,
+          email: recipients[0],
+          recipient: recipients[0],
           from: fromAddress,
           subject: subject || 'Notificación Planta RCD',
           html: html || '',
           text: text || '',
           message: text || '',
           content: html || text || '',
+          attachments: cleanAttachments,
           timestamp: new Date().toISOString(),
         };
       }
 
-      // Si NO hay ningún proveedor o webhook configurado
       if (!requestUrl) {
-        console.warn('⚠️ [Servidor /api/send-email] No hay API Key ni Webhook configurado.');
+        console.warn('⚠️ [Servidor /api/send-email] Sin servicio de correo configurado.');
         console.log('==================================================\n');
         return res.status(400).json({
           success: false,
           isConfigured: false,
-          error: 'No hay ningún servicio de correo configurado. Por favor, introduzca una Clave API (Resend "re_...", Brevo "xkeysib-...", SendGrid "SG....") o una URL de Webhook en la pestaña "Correo" de Ajustes.',
-          diagnostic: {
-            to,
-            from: fromAddress,
-            hasWebhook: Boolean(targetWebhook),
-            hasApiKey: Boolean(targetApiKey),
-          },
+          error:
+            'No hay ningún servicio de correo configurado. Introduzca SMTP/Gmail, Clave API (Resend/Brevo/SendGrid) o Webhook en Ajustes -> Correo o en las variables de entorno del servidor.',
         });
       }
 
-      console.log(`• Proveedor detectado: ${providerName}`);
-      console.log(`• URL Endpoint:       ${requestUrl}`);
-
-      // Enviar la petición HTTP al proveedor externo
       const fetchResponse = await fetch(requestUrl, {
         method: 'POST',
         headers: requestHeaders,
@@ -441,8 +712,7 @@ async function startServer() {
       });
 
       const responseText = await fetchResponse.text();
-      console.log(`• Código de respuesta HTTP: ${fetchResponse.status} ${fetchResponse.statusText}`);
-      console.log(`• Respuesta del proveedor:  ${responseText.slice(0, 500)}`);
+      console.log(`• Respuesta (${providerName}): ${fetchResponse.status}`);
       console.log('==================================================\n');
 
       let parsedResponseBody: any = null;
@@ -457,15 +727,15 @@ async function startServer() {
           success: true,
           provider: providerName,
           status: fetchResponse.status,
-          message: `Correo enviado exitosamente a través de ${providerName}.`,
+          message: `Correo enviado exitosamente a ${recipients.join(', ')} a través de ${providerName}.`,
           responseBody: parsedResponseBody,
         });
       } else {
         let helpfulTip = '';
         if (isResend && (responseText.includes('domain') || responseText.includes('verified') || fetchResponse.status === 403)) {
-          helpfulTip = ' [Aviso Resend: Si aún no ha verificado el dominio marraque.es en resend.com, el remitente debe ser onboarding@resend.dev y el destinatario debe ser el email registrado en su cuenta de Resend].';
+          helpfulTip = ' [Aviso Resend: Si aún no ha verificado el dominio, use onboarding@resend.dev o SMTP/Brevo].';
         } else if (isBrevo && (fetchResponse.status === 401 || fetchResponse.status === 403)) {
-          helpfulTip = ' [Aviso Brevo: Compruebe que la API Key (xkeysib-...) es válida y que el email remitente está autorizado en su panel de Brevo].';
+          helpfulTip = ' [Aviso Brevo: Compruebe API Key y remitente autorizado].';
         }
 
         return res.status(fetchResponse.status || 500).json({
@@ -477,10 +747,10 @@ async function startServer() {
         });
       }
     } catch (err: any) {
-      console.error('❌ [Servidor /api/send-email] Error fatal de conexión:', err);
+      console.error('❌ [Servidor /api/send-email] Error fatal:', err);
       return res.status(500).json({
         success: false,
-        error: `Error de conexión al enviar correo: ${err.message || 'Error de red en el servidor'}`,
+        error: `Error al enviar correo: ${err?.message || 'Error de red en el servidor'}`,
       });
     }
   });
