@@ -300,7 +300,15 @@ export class EmailService {
         }),
       });
 
-      const data = await serverResponse.json().catch(() => ({}));
+      const rawText = await serverResponse.text().catch(() => '');
+      let data: any = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { rawText };
+        }
+      }
 
       if (serverResponse.ok && data.success) {
         console.log('%c✅ [Email RCD] Correo entregado con éxito:', 'color: #10b981; font-weight: bold;', data);
@@ -311,7 +319,9 @@ export class EmailService {
           message: data.message || `Correo enviado correctamente a ${options.to}`,
         };
       } else {
-        const errorMsg = data.error || `Error ${serverResponse.status} al procesar el correo en el servidor`;
+        const errorMsg =
+          data.error ||
+          (rawText ? `Error ${serverResponse.status}: ${rawText.slice(0, 300)}` : `Error ${serverResponse.status} al procesar el correo en el servidor`);
         console.error('%c❌ [Email RCD] Error devuelto por el servidor:', 'color: #ef4444; font-weight: bold;', {
           status: serverResponse.status,
           error: errorMsg,
