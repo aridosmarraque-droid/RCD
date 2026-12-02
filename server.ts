@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
-import nodemailer from 'nodemailer';
+import { createTransport as createSmtpTransport } from 'nodemailer';
 
 const ALBARAN_PROMPT = `Actúa como un sistema experto de OCR y visión artificial de máxima precisión especializado en los albaranes de entrega y pesaje de la empresa "ÁRIDOS MARRAQUE S.L." (y plantas de valorización de RCD / canteras de áridos).
 
@@ -550,7 +550,7 @@ async function startServer() {
       console.log(`• Adjuntos: ${cleanAttachments.length} | SMTP: ${useSmtp ? smtpHost : 'No'}`);
 
       if (useSmtp && smtpHost && smtpUser && smtpPass) {
-        const transporter = nodemailer.createTransport({
+        const transporter = createSmtpTransport({
           host: smtpHost,
           port: smtpPort,
           secure: smtpSecure,
