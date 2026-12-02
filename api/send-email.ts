@@ -1,5 +1,3 @@
-import nodemailer from 'nodemailer';
-
 interface EmailAttachmentInput {
   filename: string;
   content: string; // base64 (with or without data:...;base64, prefix)
@@ -43,7 +41,7 @@ function isBlockedWebhookUrl(rawUrl: string): boolean {
 }
 
 function parseRecipientList(rawTo: string | string[]): string[] {
-  const rawList = Array.isArray(rawTo) ? rawTo : rawTo.split(/[,;]+/);
+  const rawList = Array.isArray(rawTo) ? rawTo : String(rawTo).split(/[,;]+/);
   return rawList
     .map((item) => item.trim())
     .filter((item) => item.length > 3 && item.includes('@'));
@@ -74,6 +72,9 @@ export default async function handler(req: any, res: any) {
 
   try {
     let body = req.body;
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(body)) {
+      body = body.toString('utf8');
+    }
     if (typeof body === 'string') {
       try {
         body = JSON.parse(body);
@@ -215,14 +216,18 @@ export default async function handler(req: any, res: any) {
     const isBrevo = targetApiKey.startsWith('xkeysib-') || targetWebhook.includes('brevo.com') || targetWebhook.includes('sendinblue.com');
     const isSendGrid = targetApiKey.startsWith('SG.') || targetWebhook.includes('sendgrid.com');
 
-    // Prioridad:
-    // 1. SMTP explícito desde el cliente, o API Key (Resend/Brevo/SendGrid), o SMTP de servidor (Gmail/SMTP), o Webhook
     const useSmtp =
       hasExplicitClientSmtp ||
       (!isResend && !isBrevo && !isSendGrid && hasServerSmtp);
 
     if (useSmtp && smtpHost && smtpUser && smtpPass) {
-      const transporter = nodemailer.createTransport({
+      const nodemailerMod: any = await import('nodemailer');
+      const createTransport = nodemailerMod.createTransport || nodemailerMod.default?.createTransport;
+      if (typeof createTransport !== 'function') {
+        throw new Error('No se pudo inicializar createTransport de nodemailer en el servidor.');
+      }
+
+      const transporter = createTransport({
         host: smtpHost,
         port: smtpPort,
         secure: smtpSecure,
@@ -242,7 +247,7 @@ export default async function handler(req: any, res: any) {
           ? fromAddress
           : `Áridos Marraque - Planta RCD <${fromAddress}>`;
 
-      const mailOptions: nodemailer.SendMailOptions = {
+      const mailOptions = {
         from: effectiveSmtpFrom,
         to: recipients.join(', '),
         replyTo: fromAddress !== smtpUser ? fromAddress : undefined,
