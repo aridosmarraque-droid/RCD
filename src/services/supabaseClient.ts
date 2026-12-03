@@ -393,14 +393,14 @@ export class SupabaseService {
 
       const albaranes = data.map(this.mapDBToAlbaran);
 
-      // 4. Hidratar las fotos de los 25 albaranes más recientes en una consulta rápida acotada
-      // para que el usuario tenga fotos inmediatas de los albaranes activos sin sobrecargar la BBDD
+      // 4. Hidratar las fotos de los 10 albaranes más recientes en una consulta rápida acotada
+      // para evitar saturar Postgres / Cloudflare (522) con cargas masivas de base64
       try {
         const recentPhotosRes = await supabase
           .from('rcd_albaranes')
           .select('rcd_id, rcd_albaran_photo_url, rcd_truck_photo_url, rcd_unload_photo_url')
           .order('rcd_created_at', { ascending: false })
-          .limit(25);
+          .limit(10);
 
         if (recentPhotosRes.data && Array.isArray(recentPhotosRes.data)) {
           const photoMap = new Map<string, any>(recentPhotosRes.data.map((r: any) => [r.rcd_id, r]));
@@ -420,6 +420,43 @@ export class SupabaseService {
       return albaranes;
     } catch (err) {
       console.warn('Notice connecting to rcd_albaranes on Supabase:', err);
+      return null;
+    }
+  }
+
+  /**
+   * Consulta ultrarrápida solo de metadatos (sin columnas base64 de fotos)
+   * ideal para informes diarios y comprobaciones entre dispositivos sin sobrecargar Supabase.
+   */
+  static async fetchAlbaranesMetadataOnly(): Promise<Albaran[] | null> {
+    const supabase = this.getClient();
+    if (!supabase) return null;
+
+    try {
+      let res = await supabase
+        .from('rcd_albaranes')
+        .select(this.CORE_ALBARAN_COLUMNS)
+        .order('rcd_created_at', { ascending: false });
+
+      if (
+        res.error &&
+        (res.error.message?.includes('column') ||
+          res.error.message?.includes('rcd_sap_') ||
+          res.error.message?.includes('rcd_origin') ||
+          res.error.message?.includes('schema'))
+      ) {
+        res = await supabase
+          .from('rcd_albaranes')
+          .select(this.BASIC_ALBARAN_COLUMNS)
+          .order('rcd_created_at', { ascending: false });
+      }
+
+      if (res.error || !res.data || !Array.isArray(res.data)) {
+        return null;
+      }
+
+      return res.data.map(this.mapDBToAlbaran);
+    } catch {
       return null;
     }
   }
@@ -459,6 +496,43 @@ export class SupabaseService {
   /**
    * Obtiene un lote de fotos para un conjunto de IDs de albaranes en segundo plano
    */
+  static async fetchPhotosBatchSafe(ids: string[]): Promise<{
+    ok: boolean;
+    photos: Record<
+      string,
+      {
+        albaranPhotoUrl?: string;
+        truckPhotoUrl?: string;
+        unloadPhotoUrl?: string;
+      }
+    >;
+  }> {
+    const supabase = this.getClient();
+    const photos: Record<string, any> = {};
+    if (!supabase || !ids || ids.length === 0) return { ok: true, photos };
+
+    try {
+      const { data, error } = await supabase
+        .from('rcd_albaranes')
+        .select('rcd_id, rcd_albaran_photo_url, rcd_truck_photo_url, rcd_unload_photo_url')
+        .in('rcd_id', ids);
+
+      if (error || !data) return { ok: false, photos };
+
+      for (const row of data) {
+        photos[row.rcd_id] = {
+          albaranPhotoUrl: row.rcd_albaran_photo_url || '',
+          truckPhotoUrl: row.rcd_truck_photo_url || '',
+          unloadPhotoUrl: row.rcd_unload_photo_url || '',
+        };
+      }
+      return { ok: true, photos };
+    } catch (err) {
+      console.warn('Notice fetching photos batch from Supabase:', err);
+      return { ok: false, photos };
+    }
+  }
+
   static async fetchPhotosBatch(ids: string[]): Promise<
     Record<
       string,
@@ -469,30 +543,8 @@ export class SupabaseService {
       }
     >
   > {
-    const supabase = this.getClient();
-    const result: Record<string, any> = {};
-    if (!supabase || !ids || ids.length === 0) return result;
-
-    try {
-      const { data, error } = await supabase
-        .from('rcd_albaranes')
-        .select('rcd_id, rcd_albaran_photo_url, rcd_truck_photo_url, rcd_unload_photo_url')
-        .in('rcd_id', ids);
-
-      if (error || !data) return result;
-
-      for (const row of data) {
-        result[row.rcd_id] = {
-          albaranPhotoUrl: row.rcd_albaran_photo_url || '',
-          truckPhotoUrl: row.rcd_truck_photo_url || '',
-          unloadPhotoUrl: row.rcd_unload_photo_url || '',
-        };
-      }
-      return result;
-    } catch (err) {
-      console.warn('Notice fetching photos batch from Supabase:', err);
-      return result;
-    }
+    const res = await this.fetchPhotosBatchSafe(ids);
+    return res.photos;
   }
 
   static async insertAlbaran(alb: Albaran): Promise<void> {
