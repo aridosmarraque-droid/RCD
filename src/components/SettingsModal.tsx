@@ -203,18 +203,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
       loading: true,
       message: 'Recopilando albaranes e hidratando fotografías del último día con entradas...',
     });
-    const res = await RCDService.sendLastDayEntriesReportManual(target);
-    if (res.success) {
-      setTestReportStatus({
-        loading: false,
-        success: true,
-        message: `¡Informe enviado (${res.provider || 'Servidor'})! Jornada: ${res.reportDate} · ${res.totalEntries} entradas · ${res.totalPhotos} fotos adjuntas (${res.partsSent} correo/s).`,
-      });
-    } else {
+    try {
+      const res = await RCDService.sendLastDayEntriesReportManual(target);
+      if (res.success) {
+        setTestReportStatus({
+          loading: false,
+          success: true,
+          message: `¡Informe enviado (${res.provider || 'Servidor'})! Jornada: ${res.reportDate} · ${res.totalEntries} entradas · ${res.totalPhotos} fotos adjuntas (${res.partsSent} correo/s).`,
+        });
+      } else {
+        setTestReportStatus({
+          loading: false,
+          success: false,
+          message: `Error al enviar informe: ${res.error}`,
+        });
+      }
+    } catch (err: any) {
       setTestReportStatus({
         loading: false,
         success: false,
-        message: `Error al enviar informe: ${res.error}`,
+        message: `Error inesperado al generar el informe: ${err?.message || String(err)}`,
       });
     }
   };
