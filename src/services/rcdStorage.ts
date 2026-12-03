@@ -425,12 +425,17 @@ export class RCDService {
     // Ejecutar con retardo para permitir que toda la interfaz y tablas se muestren al instante
     setTimeout(async () => {
       try {
-        const BATCH_SIZE = 10;
+        const BATCH_SIZE = 4;
         for (let i = 0; i < needPhotos.length; i += BATCH_SIZE) {
           const chunk = needPhotos.slice(i, i + BATCH_SIZE);
           const ids = chunk.map((a) => a.id);
 
-          const photoMap = await SupabaseService.fetchPhotosBatch(ids);
+          const batchRes = await SupabaseService.fetchPhotosBatchSafe(ids);
+          if (!batchRes.ok) {
+            console.warn('Pausando hidratación en segundo plano por latencia/error temporal de Supabase.');
+            break;
+          }
+          const photoMap = batchRes.photos;
           let updatedAny = false;
 
           const currentList = this.getAlbaranes();
@@ -454,7 +459,7 @@ export class RCDService {
           }
 
           // Pausa entre lotes para mantener el uso de CPU de Supabase en 0%
-          await new Promise((res) => setTimeout(res, 800));
+          await new Promise((res) => setTimeout(res, 1500));
         }
       } catch (e) {
         console.warn('Notice en hidratación de fotos en segundo plano:', e);
@@ -1876,7 +1881,17 @@ export class RCDService {
   private static async hydrateAlbaranesPhotos(entries: Albaran[]): Promise<Albaran[]> {
     const cloned = entries.map((e) => ({ ...e }));
 
-    // 1. Buscar fotos en IndexedDB local primero
+    // 1. Buscar fotos primero en caché en memoria e IndexedDB local (0 llamadas de red)
+    const memMap = new Map(this.getAlbaranes().map((a) => [a.id, a]));
+    for (const item of cloned) {
+      const mem = memMap.get(item.id);
+      if (mem) {
+        if (!item.albaranPhotoUrl && mem.albaranPhotoUrl) item.albaranPhotoUrl = mem.albaranPhotoUrl;
+        if (!item.truckPhotoUrl && mem.truckPhotoUrl) item.truckPhotoUrl = mem.truckPhotoUrl;
+        if (!item.unloadPhotoUrl && mem.unloadPhotoUrl) item.unloadPhotoUrl = mem.unloadPhotoUrl;
+      }
+    }
+
     try {
       const idbList = await loadAlbaranesFromIndexedDB();
       if (idbList && idbList.length > 0) {
@@ -1894,17 +1909,27 @@ export class RCDService {
       // ignore
     }
 
-    // 2. Hidratar en lote desde Supabase para los albaranes que aún no tengan alguna foto
+    // 2. Solo para los albaranes que aún no tengan fotos locales, consultar Supabase en micro-lotes de 3 con timeout corto
     if (SupabaseService.isConfigured()) {
       const missingIds = cloned
-        .filter((a) => !a.albaranPhotoUrl || !a.truckPhotoUrl || !a.unloadPhotoUrl)
+        .filter((a) => !a.albaranPhotoUrl && !a.truckPhotoUrl && !a.unloadPhotoUrl)
         .map((a) => a.id);
 
-      const BATCH_SIZE = 10;
+      const BATCH_SIZE = 3;
       for (let i = 0; i < missingIds.length; i += BATCH_SIZE) {
         const batchIds = missingIds.slice(i, i + BATCH_SIZE);
         try {
-          const photoMap = await SupabaseService.fetchPhotosBatch(batchIds);
+          const batchRes = await Promise.race([
+            SupabaseService.fetchPhotosBatchSafe(batchIds),
+            new Promise<{ ok: false; photos: Record<string, any> }>((resolve) =>
+              setTimeout(() => resolve({ ok: false, photos: {} }), 5000)
+            ),
+          ]);
+          if (!batchRes.ok) {
+            console.warn('⚠️ Supabase no respondió a tiempo al descargar fotos (522/timeout); continuando informe con datos disponibles.');
+            break;
+          }
+          const photoMap = batchRes.photos;
           for (const item of cloned) {
             const p = photoMap[item.id];
             if (p) {
@@ -1915,6 +1940,7 @@ export class RCDService {
           }
         } catch (err) {
           console.warn('Notice hidratando fotos para informe diario:', err);
+          break;
         }
       }
     }
@@ -1964,8 +1990,8 @@ export class RCDService {
       if (SupabaseService.isConfigured()) {
         try {
           remoteList = await Promise.race([
-            SupabaseService.fetchAlbaranes(),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+            SupabaseService.fetchAlbaranesMetadataOnly(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
           ]);
         } catch {
           remoteList = null;
@@ -2046,14 +2072,23 @@ export class RCDService {
     error?: string;
   }> {
     const todayStr = this.getLocalISODate(new Date());
-    const localList = this.getAlbaranes();
+    let localList = this.getAlbaranes();
+    try {
+      const idbList = await loadAlbaranesFromIndexedDB();
+      if (idbList && idbList.length > 0) {
+        localList = this.mergeAlbaranLists(localList, idbList);
+      }
+    } catch {
+      // ignore
+    }
+
     let remoteList: Albaran[] | null = null;
 
     if (SupabaseService.isConfigured()) {
       try {
         remoteList = await Promise.race([
-          SupabaseService.fetchAlbaranes(),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+          SupabaseService.fetchAlbaranesMetadataOnly(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
         ]);
       } catch {
         remoteList = null;
@@ -2067,7 +2102,7 @@ export class RCDService {
         partsSent: 0,
         totalEntries: 0,
         totalPhotos: 0,
-        error: 'No hay albaranes registrados en la base de datos para generar el informe.',
+        error: 'No hay albaranes disponibles (y Supabase no respondió a tiempo en este momento). Inténtelo de nuevo en unos segundos.',
       };
     }
 
